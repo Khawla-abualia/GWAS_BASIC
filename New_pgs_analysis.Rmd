@@ -1,0 +1,501 @@
+---
+title: "New_ogs_analysis"
+author: "Khawla"
+date: "2026-12-04"
+output: html_document
+---
+
+---
+title: "PGS_analysis"
+author: "Khawla"
+date: "2026-12-01"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+**Protocol: PGS calculation from Beagle-imputed data (GRCh37)** 
+
+# Introduction
+
+The imputed data are processed one chromosome at a time, so the server's memory isn't overwhelmed.
+
+Two log files help diagnose problems:
+
+Memory log (memlog.txt): the server's memory use over time.
+Status log (score_log.txt): which step the script reached, so you can see exactly where and why it stopped if something goes wrong.
+
+You need two terminals in RStudio Server. Open each with Tools → Terminal → New Terminal (or Alt+Shift+R), and rename them via the dropdown on the terminal tab:
+
+Terminal 1: memory logging. Writes memory use to memlog.txt while the script runs, and stops by itself when the script finishes.
+Terminal 2: data preparation and running the script. Used for the bcftools steps, for starting the R scripts, and for following score_log.txt.
+
+> Input: the Beagle output files filtered.chr1.vcf.gz … filtered.chr22.vcf.gz (already filtered to DR2 ≥ 0.8) in imputation_output37/, plus pgs_raw.rds and pgs_regions.bed made from the GRCh37 PGS scoring file.
+
+
+## Step1: Keep only the PGS variants, one VCF per chromosome
+
+```{r}
+# in screen
+cd /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS
+mkdir -p chr_vcfs
+BED="pgs_regions.bed"     # must be built from the GRCh37 PGS file, see below
+
+for chr in {1..22}; do
+  bcftools view -R "$BED" $IMP/filtered.chr${chr}.vcf.gz -Oz -o chr_vcfs/chr${chr}.vcf.gz
+  bcftools index -f -t chr_vcfs/chr${chr}.vcf.gz
+  echo "chr${chr}: $(bcftools index -n chr_vcfs/chr${chr}.vcf.gz) variants"
+done
+```
+
+## Step2: Check the results
+
+```{r}
+echo ""
+echo "=========================================="
+echo "      STEP 2 - EXTRACTION DASHBOARD"
+echo "=========================================="
+OK=0; TOTAL=0; BAD=""
+for chr in {1..22}; do
+  f="chr_vcfs/chr${chr}.vcf.gz"
+  if [ -f "$f" ]; then
+    n=$(bcftools index -n "$f"); OK=$((OK+1)); TOTAL=$((TOTAL+n))
+    printf " chr%-3s [OK]       %s variants\n" "$chr" "$n"
+  else
+    printf " chr%-3s [PROBLEM]  no file\n" "$chr"; BAD="$BAD $chr"
+  fi
+done
+echo "------------------------------------------"
+echo " Chromosomes OK:  $OK / 22"
+echo " Total variants:  $TOTAL"
+[ -z "$BAD" ] && echo " RESULT: [OK] go to Step 3" || echo " RESULT: [PROBLEM] chr:$BAD"
+echo "=========================================="
+```
+
+
+## Step3: Check for Symbolic alleles - remove them if found
+Those are alleles like del, dup and the scoring package can;t handle them.
+
+```{r}
+cd /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS
+echo ""
+echo "=========================================="
+echo "    STEP 3 - SYMBOLIC ALLELE CHECK"
+echo "=========================================="
+FIXED=""
+for f in chr_vcfs/chr*.vcf.gz; do
+  name=$(basename "$f" .vcf.gz)
+  n=$(bcftools view -H "$f" | cut -f5 | grep -c "<")
+  if [ "$n" -eq 0 ]; then
+    printf " %-6s [OK]      none found\n" "$name"
+  else
+    bcftools view -e 'ALT~"<"' "$f" -Oz -o "chr_vcfs/${name}_tmp.vcf.gz"
+    mv "chr_vcfs/${name}_tmp.vcf.gz" "$f"
+    bcftools index -f -t "$f"
+    printf " %-6s [FIXED]   removed %s symbolic alleles\n" "$name" "$n"
+    FIXED="$FIXED $name"
+  fi
+done
+echo "------------------------------------------"
+if [ -z "$FIXED" ]; then
+  echo " RESULT: [OK] no symbolic alleles - go to Step 4"
+else
+  echo " RESULT: [FIXED] cleaned:$FIXED - go to Step 4"
+fi
+echo "=========================================="
+echo ""
+```
+
+## Step5: Overview of the data
+
+Before scoring, making sure that every chromosome file contains the same people and how many of the score's variants were found in the imputated data.
+
+```{r}
+#cd /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS
+BED="pgs_regions.bed"     # same BED file as in Step 3
+
+# Samples
+FIRST=$(ls chr_vcfs/chr*.vcf.gz | head -1)
+N_SAMPLES=$(bcftools query -l "$FIRST" | wc -l)
+bcftools query -l "$FIRST" > /tmp/samples_ref.txt
+SAME="yes"
+for f in chr_vcfs/chr*.vcf.gz; do
+  bcftools query -l "$f" | cmp -s - /tmp/samples_ref.txt || SAME="no"
+done
+
+# Variants
+N_FILES=$(ls chr_vcfs/chr*.vcf.gz | wc -l)
+TOTAL=$(for f in chr_vcfs/chr*.vcf.gz; do bcftools index -n "$f"; done | awk '{s+=$1} END {print s}')
+N_SCORE=$(grep -v -E "^(track|browser|#)" "$BED" | wc -l)
+PCT=$(awk -v a="$TOTAL" -v b="$N_SCORE" 'BEGIN {printf "%.1f", 100*a/b}')
+
+if [ "$SAME" = "yes" ]; then S_ST="[OK]      same people in all files"; else S_ST="[PROBLEM] files have different people"; fi
+P=${PCT%.*}
+if   [ "$P" -ge 80 ]; then C_ST="[OK]      good coverage"
+elif [ "$P" -ge 50 ]; then C_ST="[CHECK]   lower than usual"
+else                       C_ST="[PROBLEM] very low"; fi
+
+echo ""
+echo "=================================================="
+echo "           STEP 5 - DATA OVERVIEW"
+echo "=================================================="
+printf " %-22s %s\n" "Samples (people):"   "$N_SAMPLES"
+printf " %-22s %s\n" "Same in all files:"  "$S_ST"
+echo "--------------------------------------------------"
+printf " %-22s %s\n" "Chromosome files:"   "$N_FILES / 22"
+printf " %-22s %s\n" "Score variants:"     "$N_SCORE"
+printf " %-22s %s\n" "Found in your data:" "$TOTAL"
+printf " %-22s %s\n" "Coverage:"           "$PCT %   $C_ST"
+echo "--------------------------------------------------"
+echo " Variants per chromosome:"
+for chr in {1..22}; do
+  f="chr_vcfs/chr${chr}.vcf.gz"
+  [ -f "$f" ] && printf "   chr%-3s %s\n" "$chr" "$(bcftools index -n "$f")"
+done
+echo "=================================================="
+echo ""
+```
+
+> The number of samples and the coverage- as this will be compared with the results on step 13
+chr1   428866
+   chr2   469457
+   chr3   403971
+   chr4   414636
+   chr5   357588
+   chr6   384392
+   chr7   333868
+   chr8   311698
+   chr9   239742
+   chr10  290342
+   chr11  286057
+   chr12  269314
+   chr13  208564
+   chr14  180233
+   chr15  155625
+   chr16  169377
+   chr17  146685
+   chr18  159096
+   chr19  121881
+   chr20  122990
+   chr21  78448
+   chr22  72409
+
+
+## Step6: create and save the R script score_by_chr.R
+
+```{R}
+
+cat > /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/score_by_chr.R <<'EOF'
+# ---- Settings ----
+PROJ       <- "/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS"
+CHR_DIR    <- file.path(PROJ, "chr_vcfs_gt")   # input: GT-only VCF per chromosome
+RES_DIR    <- file.path(PROJ, "chr_results")   # output: one result per chromosome
+PGS_FILE   <- file.path(PROJ, "pgs_raw.rds")   # PGS weights (GRCh37)
+N_CHR_TO_TEST <- NULL                          # NULL = all files in CHR_DIR
+CHUNK_SIZE <- 20000                            # variants scored at once; lower if memory runs out
+
+dir.create(RES_DIR, showWarnings = FALSE)
+
+log <- function(msg) { cat(format(Sys.time()), "-", msg, "\n"); flush(stdout()) }
+
+log("Script started")
+library(ApplyPolygenicScore)
+
+# ---- PGS weights ----
+log("Reading pgs_raw.rds")
+pgs_raw <- readRDS(PGS_FILE)
+if ("rsID" %in% names(pgs_raw)) pgs_raw$rsID <- NULL
+if ("hm_rsID" %in% names(pgs_raw)) names(pgs_raw)[names(pgs_raw) == "hm_rsID"] <- "ID"
+names(pgs_raw)[names(pgs_raw) == "effect_weight"] <- "beta"
+log(paste("pgs_raw ready:", nrow(pgs_raw), "rows"))
+
+# ---- Chromosome files in order ----
+chr_files <- list.files(CHR_DIR, pattern = "^chr[0-9XY]+\\.vcf\\.gz$", full.names = TRUE)
+if (length(chr_files) == 0) stop("No chromosome VCFs found in ", CHR_DIR)
+labels    <- sub("^chr(.*)\\.vcf\\.gz$", "\\1", basename(chr_files))
+num       <- suppressWarnings(as.numeric(labels))
+ord       <- order(is.na(num), num, labels)
+chr_files <- chr_files[ord]
+labels    <- labels[ord]
+if (!is.null(N_CHR_TO_TEST)) {
+  n <- min(N_CHR_TO_TEST, length(chr_files))
+  chr_files <- chr_files[seq_len(n)]; labels <- labels[seq_len(n)]
+  log(paste("TEST MODE: only running the first", n, "chromosomes"))
+}
+log(paste("Chromosomes to process:", paste(labels, collapse = ", ")))
+
+# ---- Loop over chromosomes ----
+for (k in seq_along(chr_files)) {
+  lab      <- labels[k]
+  res_file <- file.path(RES_DIR, paste0("chr", lab, "_result.rds"))
+  skp_file <- file.path(RES_DIR, paste0("chr", lab, "_skipped.txt"))
+  tag      <- paste0("chr", lab, " (", k, "/", length(chr_files), ")")
+
+  if (file.exists(res_file) || file.exists(skp_file)) {
+    log(paste(tag, ": already processed, skipping")); next
+  }
+
+  log(paste(tag, ": starting VCF import"))
+  vcf_wide <- tryCatch(
+    import.vcf(chr_files[k])$split.wide.vcf.matrices,
+    error = function(e) { log(paste(tag, "FAILED at import:", conditionMessage(e))); NULL }
+  )
+  if (is.null(vcf_wide)) next
+  fixed   <- vcf_wide$vcf.fixed.fields
+  alleles <- vcf_wide$genotyped.alleles
+  rm(vcf_wide); gc()
+  log(paste(tag, ": VCF import finished,", nrow(fixed), "variants"))
+
+  if (!identical(nrow(fixed), nrow(alleles))) {
+    log(paste(tag, "FAILED: fixed/alleles row counts differ")); rm(fixed, alleles); gc(); next
+  }
+  fixed$POS <- as.numeric(fixed$POS)
+
+  # IMPUTED DATA WITH chr1 NAMING: remove the # below only if the VCF uses "chr22"
+  # fixed$CHROM <- sub("^chr", "", fixed$CHROM)
+
+  chr_value <- unique(fixed$CHROM)
+  pgs_sub   <- pgs_raw[pgs_raw$CHROM %in% chr_value, ]
+  if (nrow(pgs_sub) == 0) {
+    msg <- paste0("no matching weights for CHROM '", paste(chr_value, collapse = ","), "'")
+    log(paste(tag, ":", msg, "- skipping")); writeLines(msg, skp_file)
+    rm(fixed, alleles, pgs_sub); gc(); next
+  }
+
+  # ---- Chunk boundaries (never split one position across two chunks) ----
+  n_var <- nrow(fixed); ends <- integer(0); s <- 1
+  while (s <= n_var) {
+    e <- min(s + CHUNK_SIZE - 1, n_var)
+    while (e < n_var && fixed$POS[e + 1] == fixed$POS[e]) e <- e + 1
+    ends <- c(ends, e); s <- e + 1
+  }
+  starts <- c(1, head(ends, -1) + 1)
+  log(paste0(tag, ": ", n_var, " variants, ", nrow(pgs_sub), " weights - scoring in ",
+             length(starts), " chunks"))
+
+  total <- NULL; score_col <- NULL; failed <- FALSE; prev_end <- -Inf
+  for (i in seq_along(starts)) {
+    s <- starts[i]; e <- ends[i]
+    upper <- if (i == length(starts)) Inf else fixed$POS[e]
+    w_sub <- pgs_sub[pgs_sub$POS > prev_end & pgs_sub$POS <= upper, ]
+    prev_end <- upper
+    if (nrow(w_sub) == 0) next
+
+    f_sub <- fixed[s:e, ]
+    f_sub$allele.matrix.row.index <- seq_len(nrow(f_sub))
+    a_sub <- alleles[s:e, , drop = FALSE]
+
+    res <- tryCatch(
+      apply.polygenic.score(
+        vcf.data                = list(vcf.fixed.fields = f_sub, genotyped.alleles = a_sub),
+        vcf.long.format         = FALSE,
+        pgs.weight.data         = w_sub,
+        missing.genotype.method = "mean.dosage",
+        max.strand.flips        = 0
+      )$pgs.output,
+      error = function(err) { log(paste(tag, "chunk", i, "FAILED:", conditionMessage(err))); NULL }
+    )
+    if (is.null(res)) { failed <- TRUE; break }
+
+    if (is.null(score_col)) {
+      score_col <- intersect(c("PGS.with.replaced.missing", "PGS.with.normalized.missing", "PGS"), names(res))[1]
+    }
+    part <- data.frame(Indiv = res$Indiv, score = res[[score_col]],
+                       n.missing.genotypes = res$n.missing.genotypes, stringsAsFactors = FALSE)
+    if (is.null(total)) {
+      total <- part
+    } else {
+      m <- match(total$Indiv, part$Indiv)
+      total$score               <- total$score + part$score[m]
+      total$n.missing.genotypes <- total$n.missing.genotypes + part$n.missing.genotypes[m]
+    }
+    rm(res, part, f_sub, a_sub, w_sub); gc()
+    log(paste0(tag, ": chunk ", i, "/", length(starts), " done"))
+  }
+
+  if (!failed && !is.null(total)) {
+    names(total)[names(total) == "score"] <- score_col
+    saveRDS(list(chrom = chr_value, n.weights = nrow(pgs_sub), pgs.output = total), res_file)
+    log(paste(tag, ": done, saved"))
+  } else {
+    log(paste(tag, "FAILED: not saved"))
+  }
+  rm(fixed, alleles, pgs_sub, total); gc()
+  log(paste0(tag, ": memory after cleanup (MB): ", round(sum(gc()[, 2]), 1)))
+}
+
+log("All chromosomes processed - check for FAILED lines, then run combine_results.R")
+EOF
+echo "Saved: score_by_chr.R"
+grep -n "^CHUNK_SIZE" /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/score_by_chr.R   # should show 20000
+
+```
+
+
+## Step6: Make a GT-only files and run the scoring as  aSLURM job
+
+```{r}
+cd /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS
+
+module load bioinfo-tools bcftools
+for chr in {1..21}; do
+  bcftools annotate -x INFO,^FORMAT/GT chr_vcfs/chr${chr}.vcf.gz -Oz -o chr_vcfs_gt/chr${chr}.vcf.gz
+  bcftools index -f -t chr_vcfs_gt/chr${chr}.vcf.gz
+  echo "chr${chr} done $(date)"
+done
+ls chr_vcfs_gt/*.tbi | wc -l     # should be 22
+
+# Part 2: scoring (about 1 day)
+module load R/4.3.2
+module load gcc/9.3.0
+export LD_LIBRARY_PATH=/sw/comp/gcc/9.3.0_irma/lib64:$LD_LIBRARY_PATH
+/usr/bin/time -v Rscript score_by_chr.R > score_log.txt 2>&1
+```
+
+
+## Step 7: Follow the job
+
+```{r}
+cd /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS
+tail -3 score_log.txt                     # current chromosome and chunk
+ls chr_results/*_result.rds | wc -l       # finished chromosomes, goal: 22
+```
+
+
+When the job is finished, the following to check for the memory use and for problems.
+
+```{r}
+grep -E "FAILED|no matching weights" score_log.txt     # should print nothing
+grep -E "Elapsed|Maximum resident" score_log.txt
+cat logs/pgs_*.err
+```
+
+> 1. Run time: about 27 hours for all 21 chromosomes.
+2.Peak memory: about 37.9 GB, safely under the 48 GB.
+
+## Step 8: combine the results
+
+```{r}
+screen -S comb
+```
+
+```{r}
+# save the combined script
+cat > /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/combine_results.R <<'EOF'
+PROJ    <- "/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS"
+CHR_DIR <- file.path(PROJ, "chr_vcfs")
+RES_DIR <- file.path(PROJ, "chr_results")
+
+log <- function(msg) { cat(format(Sys.time()), "-", msg, "\n"); flush(stdout()) }
+
+# ---- 1. Completeness check: stop if any chromosome is missing ----
+expected <- sub("^chr(.*)\\.vcf\\.gz$", "\\1",
+                list.files(CHR_DIR, pattern = "^chr[0-9XY]+\\.vcf\\.gz$"))
+done     <- sub("^chr(.*)_result\\.rds$", "\\1", list.files(RES_DIR, pattern = "_result\\.rds$"))
+skipped  <- sub("^chr(.*)_skipped\\.txt$", "\\1", list.files(RES_DIR, pattern = "_skipped\\.txt$"))
+missing  <- setdiff(expected, c(done, skipped))
+if (length(missing) > 0) {
+  stop("Missing results for chromosome(s): ", paste(missing, collapse = ", "),
+       " - rerun score_by_chr.R before combining")
+}
+if (length(done) == 0) stop("No result files found in ", RES_DIR)
+if (length(skipped) > 0) log(paste("Skipped (no matching weights):", paste(skipped, collapse = ", ")))
+log(paste("Combining", length(done), "chromosomes"))
+
+res <- lapply(done, function(lab) readRDS(file.path(RES_DIR, paste0("chr", lab, "_result.rds"))))
+
+# ---- 2. Find the score and missing-count columns ----
+cols      <- names(res[[1]]$pgs.output)
+score_col <- intersect(c("PGS.with.replaced.missing", "PGS.with.normalized.missing", "PGS"), cols)[1]
+if (is.na(score_col)) stop("No score column found. Columns are: ", paste(cols, collapse = ", "))
+if (!"n.missing.genotypes" %in% cols) stop("No n.missing.genotypes column. Columns are: ", paste(cols, collapse = ", "))
+log(paste("Using score column:", score_col))
+
+# ---- 3. Same samples in every chromosome ----
+samples <- res[[1]]$pgs.output$Indiv
+for (i in seq_along(res)) {
+  if (!setequal(res[[i]]$pgs.output$Indiv, samples)) {
+    stop("Sample list of chr", done[i], " differs from chr", done[1])
+  }
+}
+
+# ---- 4. Stack and sum per sample ----
+long <- do.call(rbind, lapply(res, function(r) {
+  data.frame(Indiv     = r$pgs.output$Indiv,
+             score     = r$pgs.output[[score_col]],
+             n.missing = r$pgs.output$n.missing.genotypes,
+             stringsAsFactors = FALSE)
+}))
+sums  <- rowsum(long[, c("score", "n.missing")], group = long$Indiv)
+final <- data.frame(Indiv               = rownames(sums),
+                    PGS                 = sums[, "score"],
+                    n.missing.genotypes = sums[, "n.missing"],
+                    stringsAsFactors = FALSE)
+final <- final[match(samples, final$Indiv), ]
+
+# ---- 5. Recalculate from the summed score ----
+total_weights <- sum(sapply(res, function(r) r$n.weights))
+final$percent.missing.genotypes <- 100 * final$n.missing.genotypes / total_weights
+final$percentile    <- 100 * ecdf(final$PGS)(final$PGS)
+final$decile        <- ceiling(final$percentile / 10)
+final$quartile      <- ceiling(final$percentile / 25)
+final$n.chromosomes <- length(done)
+
+# ---- 6. Save ----
+saveRDS(final, file.path(PROJ, "final_pgs.rds"))
+write.csv(final, file.path(PROJ, "final_pgs.csv"), row.names = FALSE)
+log(paste("Saved final_pgs.rds and final_pgs.csv:", nrow(final), "samples,",
+          length(done), "chromosomes,", total_weights, "weights"))
+EOF
+echo "Saved: combine_results.R"
+```
+
+
+
+
+```{r}
+module load R/4.3.2
+module load gcc/9.3.0
+export LD_LIBRARY_PATH=/sw/comp/gcc/9.3.0_irma/lib64:$LD_LIBRARY_PATH
+Rscript combine_results.R
+```
+
+> this step takes few seconds
+
+Check the results in R console.
+
+```{R}
+final <- readRDS("/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/final_pgs.rds")
+cat("Number of people:", nrow(final), "\n")
+head(final)
+summary(final$PGS)
+```
+
+
+> The missing count matches exactly. Every person has 167,858 missing PGS variants, and 5,773,097 − 5,605,239 = 167,858. So the only "missing" variants are the 2.9% that aren't in the imputed data at all. No individual has extra missing genotypes, which is what you'd expect after imputation with a DR2 filter.
+The distribution looks sensible. Mean (35.9) and median (37.5) are close, and the range is fairly symmetric (−272 to +279), so there's no sign of a skewed or broken score. The absolute values have no meaning on their own; only differences between people matter.
+Percentile, decile and quartile are calculated from the summed score, and match each other (for example, the 98.7th percentile is in decile 10, quartile 4).
+
+
+```{r}
+# save the final file
+write.csv(final, "/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/final_pgs_standardised.csv", row.names = FALSE)
+```
+
+
+```{r}
+# save the file to the wharf folder to be able to dowload it
+scp -r /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/final_pgs_standardised.csv /home/khawla/Desktop/wharf/khawla/khawla-sens2022579/data 
+
+```
+
+
+
+
+
+
+
+

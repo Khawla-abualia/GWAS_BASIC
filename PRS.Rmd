@@ -1,0 +1,86 @@
+---
+title: "PRS"
+author: "Khawla"
+date: "2026-08-10"
+output: html_document
+---
+
+```{r}
+
+
+Step 1. Removing symbolic allele
+Tool: bcftools
+# To remove every record whose ALT contains a symbolic allele (<DEL>, <DUP>, <INS>, <INV>, <CN2>, ...)
+bcftools view -e 'ALT~"<"' filtered_BED.vcf.gz -Oz -o filtered_BED_noSV.vcf.gz
+bcftools index -f filtered_BED_noSV.vcf.gz
+
+# Check if all is present
+bcftools view -H filtered_BED.vcf.gz | wc -l                    # records before 
+bcftools view -H filtered_BED_noSV.vcf.gz | wc -l               # records after
+# the numbers didn't change because there is no < symbol in the input file from the begining
+bcftools view -H filtered_BED_noSV.vcf.gz | cut -f5 | grep -c "<"   # should print 0-- it did print 0 and also for teh BED file before
+
+
+Step 2. Planning the splitting of data
+Tool: bcftools
+# Variant count
+bcftools view -H filtered_BED_noSV.vcf.gz | wc -l #273760
+
+# Sample count
+bcftools query -l filtered_BED_noSV.vcf.gz | wc -l #3162
+
+# Minimum position
+bcftools view -H filtered_BED_noSV.vcf.gz | awk '{print $2}' | sort -n | head -1 #2220
+
+# Maximum position
+bcftools view -H filtered_BED_noSV.vcf.gz | awk '{print $2}' | sort -n | tail -1 #249209648
+
+
+
+
+
+
+
+
+
+
+```
+
+
+```{r}
+library(ApplyPolygenicScore)
+library(vcfR)
+
+
+pgs_raw <- readRDS("/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/pgs_raw.rds")
+if ("rsID" %in% names(pgs_raw)) pgs_raw$rsID <- NULL
+if ("hm_rsID" %in% names(pgs_raw)) names(pgs_raw)[names(pgs_raw) == "hm_rsID"] <- "ID"
+names(pgs_raw)[names(pgs_raw) == "effect_weight"] <- "beta"
+
+vcf_raw <- read.vcfR("/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/filtered_BED.vcf.gz")
+vcf_data <- extract.gt(vcf_raw, element = "GT", return.alleles = TRUE)
+fix_df <- as.data.frame(vcf_raw@fix, stringsAsFactors = FALSE)
+
+
+vcf_input <- list(
+  vcf.fixed.fields = data.frame(
+    fix_df[, c("CHROM", "POS", "ID", "REF", "ALT")],
+    allele.matrix.row.index = seq_len(nrow(fix_df)),
+    stringsAsFactors = FALSE
+  ),
+  genotyped.alleles = vcf_data
+)
+
+vcf_key <- paste(vcf_input$vcf.fixed.fields$CHROM, vcf_input$vcf.fixed.fields$POS, sep=":")
+pgs_key <- paste(pgs_raw$CHROM, pgs_raw$POS, sep=":")
+pgs_filtered <- pgs_raw[pgs_key %in% vcf_key, ]
+
+chrom_list <- unique(vcf_input$vcf.fixed.fields$CHROM)
+
+pgs_result <- apply.polygenic.score(
+  vcf.data          = vcf_input,
+  pgs.weight        = pgs_filtered,
+  max.strand.flips  = 0
+)
+
+```

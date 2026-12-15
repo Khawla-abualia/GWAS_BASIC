@@ -1,0 +1,300 @@
+---
+title: "PRS_Imputation"
+author: "Khawla"
+date: "2026-12-01"
+output: html_document
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(eval = FALSE)
+```
+
+This analysis aimed to impute the missing snps in teh data.
+
+
+## Download the data from the website
+
+**Referene Panel** [https://bochet.gcc.biostat.washington.edu/beagle/1000_Genomes_phase3_v5a/b37.vcf]
+
+**Genetic maps** [https://bochet.gcc.biostat.washington.edu/beagle/genetic_maps/]
+
+
+## Create data subfolders
+
+
+```{r}
+mkdir -p /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/{reference_panel,genetic_maps,imputation_output}
+```
+
+Move the dpwnloaded data from the internet to the working directory. 
+
+```{r}
+scp -r /home/khawla/Desktop/wharf/khawla/khawla-sens2022579/data/grch37 /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/reference_panel
+
+unzip plink.GRCh37.map.zip
+
+scp -r /home/khawla/Desktop/wharf/khawla/khawla-sens2022579/data/human_g1k_v37.fasta.gz /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS
+
+scp -r /home/khawla/Desktop/wharf/khawla/khawla-sens2022579/data/plink.GRCh37.map.zip /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/genetic_maps 
+```
+
+
+## Load tools 
+
+```{r}
+module load bioinfo-tools
+module load samtools Beagle/5.4
+
+export BCFTOOLS_PLUGINS=~/Desktop/wharf/khawla/khawla-sens2022579/data/poly/bcftools-1.24/plugins
+bcftools plugin -l | grep fixref
+```
+
+
+## Create shortcuts for the files and its paths
+
+```{r}
+VCF="/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/final_filtered_dataset.vcf.gz"
+FASTA="/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/human_g1k_v37.fasta"
+REF_DIR="/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/reference_panel/grch37"
+MAP_DIR="/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/genetic_maps"
+BEAGLE_JAR="/sw/bioinfo/Beagle/5.4/bianca/beagle.jar"
+OUT="/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS/imputation_output37"
+```
+
+
+## VCF checking step
+
+```{r}
+# Indexing of  vcf
+bcftools index -f $VCF
+ 
+# Check chromosome names:
+bcftools view -H $VCF | head -n1 | cut -f1
+# Tells how chromosomes are named (chr1 vs 1).
+ 
+# Check variant numbers:
+bcftools index -n $VCF
+```
+
+## Cleaning up VCF files (Beagle works only with single SNPs)
+
+```{r}
+# Keep only simple SNPs:
+bcftools view -m2 -M2 -v snps -r $(echo {1..22} | tr ' ' ',') $VCF -Ou | bcftools norm -d all -Oz -o $OUT/step1.vcf.gz
+
+#   -m2 -M2 : keep variants with exactly 2 alleles (biallelic)
+#   -v snps : keep only SNPs (no indels, no symbolic alleles)
+#   -r chr1,chr2,...,chr22 : restrict to autosomes 1–22
+# $VCF : input VCF
+# -Ou : output uncompressed VCF to pipe into next command
+# bcftools norm -d all : remove duplicate positions
+# -Oz : output compressed VCF
+# -o $OUT/step1.vcf.gz : write cleaned SNP-only VCF
+
+# Normalize against reference genome: 
+
+# Keep only simple SNPs:
+bcftools view -m2 -M2 -v snps -r $(echo {1..22} | tr ' ' ',') $VCF -Ou | bcftools norm -d all -Oz -o $OUT/step1.vcf.gz
+
+#   -m2 -M2 : keep variants with exactly 2 alleles (biallelic)
+#   -v snps : keep only SNPs (no indels, no symbolic alleles)
+#   -r chr1,chr2,...,chr22 : restrict to autosomes 1–22
+# $VCF : input VCF
+# -Ou : output uncompressed VCF to pipe into next command
+# bcftools norm -d all : remove duplicate positions
+# -Oz : output compressed VCF
+# -o $OUT/step1.vcf.gz : write cleaned SNP-only VCF
+
+# Normalize against reference genome: 
+
+#bcftools norm -c x -f $FASTA $OUT/step1.vcf.gz -Oz -o $OUT/for_imputation.vcf.gz
+
+# Fix swapped/flipped alleles, drop sites that can't be fixed
+bcftools +fixref $OUT/step1.vcf.gz -Ou -- -f $FASTA -m flip -d \ | bcftools sort -Oz -o $OUT/for_imputation.vcf.gz 
+
+
+ # Create index for the cleaned VCF
+bcftools index -t $OUT/for_imputation.vcf.gz
+
+ # Number of variants in the VCF
+bcftools index -n $OUT/for_imputation.vcf.gz
+```
+
+## Test imputation on chr 22
+
+```{r}
+# 1. Define chromosome variable sets the shell variable "chr" to 22
+# -----------------------------
+chr=22
+
+# ---------------------------------------------------------
+# 2. Extract target sample variants for this chromosome
+# ---------------------------------------------------------
+bcftools view -r $chr $OUT/for_imputation.vcf.gz -Oz -o $OUT/target.chr$chr.vcf.gz
+bcftools index -t $OUT/target.chr$chr.vcf.gz
+
+# -r chr22 : extract only chromosome 22
+# $OUT/for_imputation.vcf.gz : your target VCF
+# -Oz : output compressed bgzip VCF
+# -o : output file
+# Produces: target.chr22.vcf.gz
+
+# ---------------------------------------------------------
+# 3. Extract reference panel SNPs for this chromosome
+# ---------------------------------------------------------
+bcftools view -m2 -M2 -v snps $REF_DIR/chr$chr.1kg.phase3.v5a.vcf.gz -Oz -o $OUT/ref.chr$chr.vcf.gz
+bcftools index -t $OUT/ref.chr$chr.vcf.gz
+
+# -m2 -M2 : keep only biallelic variants (min=2 alleles, max=2 alleles)
+# -v snps : keep only SNPs (drop indels, SVs)
+# Input: 1kGP reference panel for chr22
+# Output: ref.chr22.vcf.gz
+
+# ---------------------------------------------------------
+# 5. Run Beagle imputation
+# ---------------------------------------------------------
+java -Xmx50g -jar $BEAGLE_JAR gt=$OUT/target.chr$chr.vcf.gz ref=$OUT/ref.chr$chr.vcf.gz map=$MAP_DIR/plink.chr$chr.GRCh37.map out=$OUT/imputed.chr$chr nthreads=8
+
+# -Xmx50g : allocate 50 GB RAM
+# gt= : target genotypes
+# ref= : reference haplotypes
+# map= : genetic map
+# out= : prefix for output files
+# nthreads=8 : use 8 CPU threads
+# Produces: imputed.chr22.vcf.gz
+# ---------------------------------------------------------
+# 6. Index imputed VCF
+# ---------------------------------------------------------
+bcftools index $OUT/imputed.chr$chr.vcf.gz
+
+# Creates .csi index for fast querying
+
+# ---------------------------------------------------------
+# 7. Filter imputed variants by imputation quality (DR2)
+# ---------------------------------------------------------
+bcftools view -i 'INFO/DR2>=0.8' $OUT/imputed.chr$chr.vcf.gz -Oz -o $OUT/filtered.chr$chr.vcf.gz
+
+# Keep only variants with DR2 ≥ 0.8 (high-quality imputation)
+# Produces: filtered.chr22.vcf.gz
+
+# ---------------------------------------------------------
+# 8. Index filtered VCF
+# ---------------------------------------------------------
+bcftools index $OUT/filtered.chr$chr.vcf.gz
+
+# ---------------------------------------------------------
+# 9. Check numbers
+# ---------------------------------------------------------
+bcftools index -t $OUT/target.chr$chr.vcf.gz
+bcftools index -n $OUT/target.chr$chr.vcf.gz      # your chr22 BEFORE imputation 7,259
+bcftools index -n $OUT/filtered.chr$chr.vcf.gz    # your chr22 AFTER imputation + quality filter 135813
+
+
+## more imputation quality checks
+
+tail -30 $OUT/imputed.chr$chr.log
+
+## samples didn’t change
+bcftools query -l $OUT/target.chr$chr.vcf.gz | wc -l
+bcftools query -l $OUT/filtered.chr$chr.vcf.gz | wc -l
+```
+
+
+## Run imputation for all of the chromosomes
+
+```{r}
+cat > beagle_imputation_array.sh << 'EOF'
+#!/bin/bash
+#SBATCH -A sens2022579
+#SBATCH -p core
+#SBATCH -n 8
+#SBATCH -t 12:00:00
+#SBATCH -J beagle_imp
+#SBATCH --array=1-22
+#SBATCH -o logs/beagle_%A_chr%a.out
+#SBATCH -e logs/beagle_%A_chr%a.err
+
+set -euo pipefail
+chr=${SLURM_ARRAY_TASK_ID}
+BASE=/home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS
+REF_DIR=$BASE/reference_panel/grch37
+MAP_DIR=$BASE/genetic_maps
+OUT=$BASE/imputation_output37
+BEAGLE_JAR=/sw/bioinfo/Beagle/5.4/bianca/beagle.jar
+DR2_MIN=0.8
+
+echo "Chromosome ${chr} started: $(date)"
+
+bcftools view -r ${chr} $OUT/for_imputation.vcf.gz -Oz -o $OUT/target.chr${chr}.vcf.gz
+bcftools index -f -t $OUT/target.chr${chr}.vcf.gz
+
+bcftools view -m2 -M2 -v snps $REF_DIR/chr${chr}.1kg.phase3.v5a.vcf.gz \
+  -Oz -o $OUT/ref.chr${chr}.vcf.gz
+bcftools index -f -t $OUT/ref.chr${chr}.vcf.gz
+
+java -Xmx50g -jar $BEAGLE_JAR \
+  gt=$OUT/target.chr${chr}.vcf.gz \
+  ref=$OUT/ref.chr${chr}.vcf.gz \
+  map=$MAP_DIR/plink.chr${chr}.GRCh37.map \
+  out=$OUT/imputed.chr${chr} \
+  nthreads=${SLURM_NTASKS}
+bcftools index -f $OUT/imputed.chr${chr}.vcf.gz
+
+bcftools view -i "INFO/DR2>=${DR2_MIN}" $OUT/imputed.chr${chr}.vcf.gz \
+  -Oz -o $OUT/filtered.chr${chr}.vcf.gz
+bcftools index -f $OUT/filtered.chr${chr}.vcf.gz
+
+echo "chr${chr} target markers:   $(bcftools index -n $OUT/target.chr${chr}.vcf.gz)"
+echo "chr${chr} imputed markers:  $(bcftools index -n $OUT/imputed.chr${chr}.vcf.gz)"
+echo "chr${chr} filtered markers: $(bcftools index -n $OUT/filtered.chr${chr}.vcf.gz)"
+echo "chr${chr} samples target:   $(bcftools query -l $OUT/target.chr${chr}.vcf.gz | wc -l)"
+echo "chr${chr} samples filtered: $(bcftools query -l $OUT/filtered.chr${chr}.vcf.gz | wc -l)"
+bcftools query -f '%INFO/DR2\n' $OUT/imputed.chr${chr}.vcf.gz | \
+  awk -v c=${chr} '{ if ($1 >= 0.8) a++; else if ($1 >= 0.3) b++; else d++ }
+       END { print "chr" c " DR2>=0.8: " a "  0.3-0.8: " b "  <0.3: " d }'
+grep -E "Study +markers|Reference markers" $OUT/imputed.chr${chr}.log || true
+echo "Chromosome ${chr} finished: $(date)"
+EOF
+```
+
+
+Run the code.
+
+```{r}
+# open new screen to allow it to run in the background
+
+screen -S beagle
+cd /home/khawla/Desktop/proj/BASIC_GWAS/RK-2019_190718/RK-2019_190718_PLINK_PCF_PLUS
+module load bioinfo-tools
+module load bcftools Beagle/5.4
+```
+
+
+```{r}
+#inside of the screen run the code
+
+for chr in {1..1}; do
+  SLURM_ARRAY_TASK_ID=$chr SLURM_NTASKS=3 bash beagle_imputation_array.sh \
+    > logs/beagle_chr${chr}.out 2> logs/beagle_chr${chr}.err
+done
+```
+
+
+Check the output.
+
+```{r}
+ls $OUT/filtered.chr*.vcf.gz | wc -l                 # should be 22
+grep -L "finished" logs/beagle_chr*.out              # lists any chromosome that did NOT finish
+grep -il "error\|exception" logs/beagle_chr*.err     # lists any log with errors
+```
+
+
+
+
+
+
+
+
+
+
